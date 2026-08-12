@@ -22,7 +22,13 @@ class KeyViewList(UserList):
             self[self.key(item)] = item
 
         def remove(self, item):
-            del self[self.key(item)]
+            key_val = self.key(item)
+            if key_val in self and self[key_val] == item:
+                del self[key_val]
+            else:
+                to_delete = [k for k, v in self.items() if v == item]
+                for k in to_delete:
+                    del self[k]
 
         def extend(self, items):
             for item in items:

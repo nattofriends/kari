@@ -11,6 +11,7 @@ import string
 import threading
 import traceback
 import time
+import asyncio
 from asyncio import get_event_loop
 from collections import defaultdict
 from itertools import zip_longest
@@ -41,6 +42,16 @@ log = logging.getLogger('kari')
 
 class Disconnection(Exception):
     pass
+
+
+NETWORK_ERRORS = (
+    socket.error,
+    OSError,
+    ssl.SSLError,
+    irc.client.ServerConnectionError,
+    Disconnection,
+    ConnectionError,
+)
 
 
 @attr.s
@@ -96,7 +107,6 @@ class Kari:
         adapter = HTTPAdapter(max_retries=Retry(
             total=3,
             backoff_factor=0.1,
-            allowed_methods=None,
         ))
 
         self.slack_session.mount('http://', adapter)
@@ -109,14 +119,21 @@ class Kari:
             'Authorization': f"Bearer {config['slack']['websocket_token']}"
         }
 
-        self.slack_channels = KeyViewList(self.slack_api('conversations.list')['channels'])
-        users = KeyViewList(self.slack_api('users.list')['members'])
+        self.slack_channels = KeyViewList(self._slack_paginated_api('conversations.list', 'channels'))
+        users = KeyViewList(self._slack_paginated_api('users.list', 'members'))
 
         self.slack_channel_by_name = self.slack_channels.register_itemgetter('name')
         self.slack_channel_by_id = self.slack_channels.register_itemgetter('id')
 
-        self.slack_own_user_id = [u['id'] for u in users if u['name'] == config['slack']['username']][0]
-        self.slack_real_user_id = [u['id'] for u in users if u['name'] == config['slack']['realuser_username']][0]
+        own_user = next((u for u in users if u['name'] == config['slack']['username']), None)
+        if not own_user:
+            raise ValueError(f"Configured bot username '{config['slack']['username']}' not found in Slack workspace")
+        self.slack_own_user_id = own_user['id']
+
+        real_user = next((u for u in users if u['name'] == config['slack']['realuser_username']), None)
+        if not real_user:
+            raise ValueError(f"Configured realuser username '{config['slack']['realuser_username']}' not found in Slack workspace")
+        self.slack_real_user_id = real_user['id']
         self.slack_user_by_id = users.register_itemgetter('id')
 
         self._init_error_channel(config['slack']['errors'][1:])
@@ -196,7 +213,7 @@ class Kari:
 
     def thread_bomb(self, target):
         target.join()
-        os._exit(1)
+        log.error("IRC thread terminated.")
 
     def slack_api(self, endpoint, params=None, headers=None):
         before = time.time()
@@ -218,16 +235,31 @@ class Kari:
 
         return resp
 
+    def _slack_paginated_api(self, endpoint, items_key, params=None):
+        items = []
+        params = dict(params or {})
+        while True:
+            resp = self.slack_api(endpoint, params=params)
+            if not resp.get('ok'):
+                raise RuntimeError(f"Slack API call '{endpoint}' failed: {resp}")
+            items.extend(resp.get(items_key, []))
+            cursor = resp.get('response_metadata', {}).get('next_cursor')
+            if not cursor:
+                break
+            params['cursor'] = cursor
+        return items
+
     def irc_connect(self, config):
-        # XXX: Backoff on failures?
         while True:
             reactor = irc.client.Reactor()
 
             try:
                 for irc_server in self.irc_servers:
-                    if irc_server.conf['ssl']:
+                    if irc_server.conf.get('ssl', False):
                         ssl_ctx = ssl.create_default_context()
-                        ssl_ctx.check_hostname = False
+                        ssl_ctx.check_hostname = irc_server.conf.get('verify_ssl', True)
+                        if not ssl_ctx.check_hostname:
+                            ssl_ctx.verify_mode = ssl.CERT_NONE
                         wrapper = functools.partial(ssl_ctx.wrap_socket, server_hostname=irc_server.conf['hostname'])
                     else:
                         def wrapper(x): return x
@@ -236,28 +268,28 @@ class Kari:
                         server=irc_server.conf['hostname'],
                         port=int(irc_server.conf['port']),
                         nickname=irc_server.conf['nickname'],
-                        password=irc_server.conf['password'],
+                        password=irc_server.conf.get('password'),
                         connect_factory=irc.connection.Factory(wrapper=wrapper),
                     )
 
-                # Necessary because the view key is conn which we just assigned to
                 self.irc_servers.refresh()
 
                 reactor.add_global_handler('pubmsg', self.irc_message)
                 reactor.add_global_handler('privmsg', self.irc_message)
                 reactor.add_global_handler('action', self.irc_message)
-                # reactor will actually not stop for this by default, if the server says it's over,
-                # reactor will just continue processing an empty list of sockets.
                 reactor.add_global_handler('disconnect', self.irc_disconnect)
 
-                # No reason to poll so hard, we should believe select(3) works.
                 reactor.process_forever(timeout=60.0)
-            except (select.error, Disconnection) as ex:
-                log.error(f'Received exception from irc: {ex}: {str(ex)}, reconnecting')
-
-                for sock in reactor.sockets:
-                    sock.shutdown(socket.SHUT_RDWR)
-                    sock.close()
+            except NETWORK_ERRORS as ex:
+                log.error(f'Received network exception from IRC: {ex}, retrying in 5s...')
+                time.sleep(5)
+            finally:
+                for sock in list(getattr(reactor, 'sockets', [])):
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                        sock.close()
+                    except Exception:
+                        pass
 
     async def slack_connect(self):
         while True:
@@ -266,20 +298,10 @@ class Kari:
                     'apps.connections.open',
                     headers=self.slack_socket_token_header,
                 )
-            except requests.exceptions.HTTPError as ex:
-                log.error(f'Exception calling apps.connections.open: {ex}, reconnecting')
-                # Will this work if we had troubles with apps.connections.open? No idea!
-                try:
-                    self.slack_error(f'Exception calling apps.connections.open: {ex}, reconnecting')
-                except requests.exceptions.HTTPError as ex2:
-                    log.error(f'Exception reporting exception: {ex2}')
-                break
             except Exception as ex:
-                log.error(f'Last resort Exception calling apps.connections.open: {ex}, reconnecting')
-                exc_text = traceback.format_exc()
-                print(exc_text)
-                self.slack_error(f'Last resort Exception calling apps.connections.open: {ex}, reconnecting\n```{exc_text}```')
-                break
+                log.error(f'Exception calling apps.connections.open: {ex}, retrying in 5s')
+                await asyncio.sleep(5)
+                continue
 
             try:
                 async with websockets.connect(resp['url']) as ws:
@@ -291,21 +313,13 @@ class Kari:
             except Disconnection:
                 log.error('Slack remote wants to disconnect gracefully, reconnecting')
             except websockets.exceptions.ConnectionClosed as ex:
-                log.error(f'Exception from websockets: {ex}, reconnecting')
-                self.slack_error(f'Exception from websockets: {ex}, reconnecting')
-            except ConnectionError as ex:
-                log.error(f'Exception from sockets: {ex}, reconnecting')
-                self.slack_error(f'Exception from sockets: {ex}, reconnecting')
-            except OSError as ex:
-                # We don't look at errno too hard because it isn't exposed
-                # in the case of a "combined exception" (asyncio stuff).
-                log.error(f'OSError: (maybe socket related): {ex}, reconnecting')
-                self.slack_error(f'OSError: (maybe socket related): {ex}, reconnecting')
+                log.error(f'Exception from websockets: {ex}, reconnecting in 5s')
             except Exception as ex:
-                log.error(f'Last resort Exception: {ex}, reconnecting')
-                exc_text = traceback.format_exc()
-                print(exc_text)
-                self.slack_error(f'Last resort Exception: {ex}, reconnecting\n```{exc_text}```')
+                log.error(f'Exception from Slack websocket: {ex}, reconnecting in 5s')
+            finally:
+                self.slack_ws = None
+
+            await asyncio.sleep(5)
 
     def _extract_pm_config(self, topic):
         m = re.fullmatch(r'(?P<server>[^/]+)/(?P<target>[^/]+)', topic)
@@ -428,7 +442,7 @@ class Kari:
                     irc_server.conf.get('users', {}).get(
                         nick
                     ) or nick.lower(),
-                    f'https://avatars.dicebear.com/api/personas/{md5(nick.lower().encode("utf-8")).hexdigest()}.png',
+                    f'https://api.dicebear.com/7.x/personas/png?seed={md5(nick.lower().encode("utf-8")).hexdigest()}',
                 ),
                 'unfurl_links': True,
                 'unfurl_media': True,
@@ -437,6 +451,9 @@ class Kari:
         )
 
     def slack_error(self, error_msg):
+        if not hasattr(self, 'slack_error_channel_id'):
+            log.error(f'Slack error before error channel initialized: {error_msg}')
+            return
         self.slack_api(
             "chat.postMessage",
             {
@@ -447,28 +464,48 @@ class Kari:
 
     def mirror_upload(self, slack_channel, slack_ts, irc_conn, irc_channel, slack_url):
         log.info(f'Mirroring {slack_url}')
+        max_size = 50 * 1024 * 1024  # 50MB limit
 
-        resp = self.slack_session.get(slack_url)
+        try:
+            with self.slack_session.get(slack_url, stream=True) as r:
+                r.raise_for_status()
+                content_length = r.headers.get('Content-Length')
+                if content_length and int(content_length) > max_size:
+                    log.warning(f'File {slack_url} exceeds size limit ({content_length} bytes), skipping mirror')
+                    return
 
-        resp = requests.post(
-            self.mirror_conf['host'],
-            data={'k': self.mirror_conf['key']},
-            files={'f': (basename(slack_url), BytesIO(resp.content), resp.headers['Content-Type'])},
-            timeout=UPLOAD_REQUEST_TIMEOUT,
-        ).json()
+                buf = BytesIO()
+                downloaded = 0
+                for chunk in r.iter_content(chunk_size=65536):
+                    downloaded += len(chunk)
+                    if downloaded > max_size:
+                        log.warning(f'File {slack_url} exceeded 50MB stream limit, skipping mirror')
+                        return
+                    buf.write(chunk)
 
-        self.slack_api(
-            "chat.postMessage",
-            {
-                'username': 'pshuu_mirror',
-                'text': resp['share_url'],
-                'channel': slack_channel,
-                'thread_ts': slack_ts,
-                'reply_broadcast': True,
-                'unfurl_links': False,
-                'unfurl_media': False,
-            }
-        )
+                content_type = r.headers.get('Content-Type', 'application/octet-stream')
+
+            upload_resp = requests.post(
+                self.mirror_conf['host'],
+                data={'k': self.mirror_conf['key']},
+                files={'f': (basename(slack_url), buf.getvalue(), content_type)},
+                timeout=UPLOAD_REQUEST_TIMEOUT,
+            ).json()
+
+            self.slack_api(
+                "chat.postMessage",
+                {
+                    'username': 'pshuu_mirror',
+                    'text': upload_resp['share_url'],
+                    'channel': slack_channel,
+                    'thread_ts': slack_ts,
+                    'reply_broadcast': True,
+                    'unfurl_links': False,
+                    'unfurl_media': False,
+                }
+            )
+        except Exception as ex:
+            log.error(f'Failed to mirror upload {slack_url}: {ex}')
 
     async def slack_event(self, msg):
         type_ = msg.get('type')
@@ -639,36 +676,36 @@ class Kari:
 
 def apply_span(msg, span, md_char):
     begin, end = span
+    if begin >= len(msg):
+        return
+
     if end is None:
         end = len(msg)
         msg.append('')
 
-    # Move the bold in if the leading character is a space,
-    # for which Slack won't bold the span.
     real_begin = begin
-    while msg[begin + 1] == ' ':
+    while begin + 1 < len(msg) and msg[begin + 1] == ' ':
         begin += 1
 
-    # Insert the substitute character with a zero width space if necessary.
-    if begin == 0 or msg[begin - 1] not in LETTERS_NUMBERS:
+    if begin == 0 or (begin - 1 >= 0 and msg[begin - 1] not in LETTERS_NUMBERS):
         msg[begin] = md_char
     else:
         msg[begin] = '\u200b' + md_char
 
-    # Add back the space.
-    if begin != real_begin:
+    if begin != real_begin and real_begin < len(msg):
         msg[real_begin] = ' '
 
     real_end = end
-    while msg[end - 1] == ' ':
+    while end > 0 and end - 1 < len(msg) and msg[end - 1] == ' ':
         end -= 1
 
-    if end == len(msg) - 1 or msg[end + 1] not in LETTERS_NUMBERS:
-        msg[end] = md_char
-    else:
-        msg[end] = md_char + '\u200b'
+    if end < len(msg):
+        if end >= len(msg) - 1 or (end + 1 < len(msg) and msg[end + 1] not in LETTERS_NUMBERS):
+            msg[end] = md_char
+        else:
+            msg[end] = md_char + '\u200b'
 
-    if end != real_end:
+    if end != real_end and real_end < len(msg):
         msg[real_end] = ' '
 
 
@@ -741,18 +778,20 @@ def reformat_slack(msg):
 def privmsg(irc_conn, irc_channel, msg, should_reformat=True):
     if should_reformat:
         msg = reformat_slack(msg)
-    msgs = msg.split('\n')
 
-    bytes_available = 512 - len('PRIVMSG {} :\r\n'.format(irc_channel))
-    for msg in msgs:
-        msg_bytes = irc_conn.encode(msg)
+    encoding = getattr(irc_conn, 'transmit_encoding', 'utf-8')
+    limit = 512 - len(f'PRIVMSG {irc_channel} :\r\n'.encode(encoding))
 
-        while len(msg_bytes) > bytes_available:
-            space_idx = msg_bytes.rfind(b' ', 0, bytes_available)
-            fragment = msg_bytes[:space_idx]
-            msg_bytes = msg_bytes[space_idx + 1:]
-            irc_conn.privmsg(irc_channel, fragment.decode(irc_conn.transmit_encoding))
-        irc_conn.privmsg(irc_channel, msg_bytes.decode(irc_conn.transmit_encoding))
+    for line in msg.split('\n'):
+        while line:
+            chunk = line[:limit]
+            while len(chunk.encode(encoding)) > limit:
+                chunk = chunk[:-1]
+            space = chunk.rfind(' ')
+            if len(line) > len(chunk) and space > 0:
+                chunk = chunk[:space]
+            irc_conn.privmsg(irc_channel, chunk)
+            line = line[len(chunk):].lstrip(' ')
 
 
 if __name__ == '__main__':
