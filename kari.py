@@ -2,14 +2,11 @@ import functools
 import html
 import json
 import logging
-import os
 import re
-import select
 import socket
 import ssl
 import string
 import threading
-import traceback
 import time
 import asyncio
 from asyncio import get_event_loop
@@ -91,24 +88,13 @@ class Kari:
 
         self.mirror_conf = config['slack']['file_mirror']
 
-        # Set up Slack
-        resp = requests.post(
-            'https://slack.com/api/users.list',
-            headers={'Authorization': f"Bearer {config['slack']['avatar_pilfering_token']}"},
-            timeout=REQUEST_TIMEOUT,
-        ).json()
-
-        self.irc_username_to_slack_avatar = {u['name']: u['profile']['image_512'] for u in resp['members']}
-
-        # Slack client doesn't uses sessions -> keepalive, just use requests.
+        # Set up Slack session first so all API calls benefit from retry adapter.
         self.slack_session = requests.Session()
-        # Oh, Requests...
         self.slack_session.request = functools.partial(self.slack_session.request, timeout=REQUEST_TIMEOUT)
         adapter = HTTPAdapter(max_retries=Retry(
             total=3,
             backoff_factor=0.1,
         ))
-
         self.slack_session.mount('http://', adapter)
         self.slack_session.mount('https://', adapter)
 
@@ -118,6 +104,14 @@ class Kari:
         self.slack_socket_token_header = {
             'Authorization': f"Bearer {config['slack']['websocket_token']}"
         }
+
+        # Fetch avatar map using a separate token via the configured session.
+        avatar_resp = self.slack_session.post(
+            'https://slack.com/api/users.list',
+            data=None,
+            headers={'Authorization': f"Bearer {config['slack']['avatar_pilfering_token']}"},
+        ).json()
+        self.irc_username_to_slack_avatar = {u['name']: u['profile']['image_512'] for u in avatar_resp.get('members', [])}
 
         self.slack_channels = KeyViewList(self._slack_paginated_api('conversations.list', 'channels'))
         users = KeyViewList(self._slack_paginated_api('users.list', 'members'))
@@ -748,12 +742,14 @@ def delink(match):
 
     # Not handling user references (startswith('@')) because why would you do that
     if inner.startswith('#'):
-        _, name = inner.split('|')
-        return '#' + name
+        if '|' in inner:
+            _, name = inner.split('|', 1)
+            return '#' + name
+        return inner  # bare channel ID with no display name
     else:
         # URL: maybe resolved, maybe not
         if '|' in inner:
-            full_url, display_url = inner.split('|')
+            full_url, _ = inner.split('|', 1)
             return full_url
         return inner
 
