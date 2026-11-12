@@ -186,9 +186,6 @@ class Kari:
             daemon=True,
         )
         irc_thread.start()
-        threading.Thread(
-            target=self.thread_bomb, args=(irc_thread,), daemon=True,
-        ).start()
 
         self.loop = get_event_loop()
 
@@ -205,9 +202,7 @@ class Kari:
             raise ValueError(f"Bot not joined to configured slack channel #{error_channel_name}")
         self.slack_error_channel_id = error_channel['id']
 
-    def thread_bomb(self, target):
-        target.join()
-        log.error("IRC thread terminated.")
+
 
     def slack_api(self, endpoint, params=None, headers=None):
         before = time.time()
