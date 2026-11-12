@@ -4,21 +4,33 @@
 #
 #    pip-compile --allow-unsafe --output-file=requirements.txt requirements-minimal.in
 #
-annotated-doc==0.0.5
+annotated-doc==0.0.6
     # via typer
+annotated-types==0.8.0
+    # via pydantic
 attrs==26.1.0
     # via -r requirements-minimal.in
-build==1.5.0
+build==1.6.1
     # via pip-tools
-certifi==2026.7.22
+certifi==2026.10.23
     # via requests
-charset-normalizer==3.4.9
+cfgv==3.5.0
+    # via pre-commit
+charset-normalizer==3.5.2
     # via requests
-click==8.4.2
+click==8.5.1
     # via pip-tools
-emoji==2.15.0
+distlib==0.4.4
+    # via virtualenv
+emoji==2.16.0
     # via -r requirements-minimal.in
-idna==3.18
+filelock==4.2.10
+    # via
+    #   python-discovery
+    #   virtualenv
+identify==2.6.20
+    # via pre-commit
+idna==3.20
     # via requests
 irc==20.5.0
     # via -r requirements-minimal.in
@@ -43,61 +55,84 @@ jaraco-text==4.3.0
     # via
     #   irc
     #   jaraco-collections
-markdown-it-py==4.2.0
+markdown-it-py==4.3.0
     # via rich
 mdurl==0.1.2
     # via markdown-it-py
-more-itertools==11.1.0
+more-itertools==11.2.1
     # via
     #   irc
     #   jaraco-functools
     #   jaraco-stream
     #   jaraco-text
+nodeenv==1.12.0
+    # via pre-commit
 packaging==26.3
     # via
     #   build
+    #   virtualenv
     #   wheel
-pip-tools==7.6.1
+pip-tools==7.6.2
     # via -r requirements-minimal.in
-pygments==2.20.0
+platformdirs==4.14.5
+    # via virtualenv
+pre-commit==4.7.0
+    # via -r requirements-minimal.in
+pydantic==2.14.3
+    # via typer
+pydantic-core==2.50.4
+    # via pydantic
+pygments==2.21.0
     # via rich
-pyproject-hooks==1.2.0
+pyproject-hooks==1.3.3
     # via
     #   build
     #   pip-tools
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via tempora
-pytz==2026.3.post1
+python-discovery==1.9.5
+    # via virtualenv
+pytz==2026.6
     # via irc
 pyyaml==6.0.3
-    # via -r requirements-minimal.in
+    # via
+    #   -r requirements-minimal.in
+    #   pre-commit
 requests==2.34.2
     # via -r requirements-minimal.in
 rich==15.0.0
     # via typer
 shellingham==1.5.4
     # via typer
-six==1.17.0
-    # via python-dateutil
-tempora==5.12.0
+tempora==5.13.0
     # via
     #   irc
     #   jaraco-logging
-typer==0.27.1
+typer==0.29.1
     # via typer-slim
 typer-slim==0.24.0
     # via jaraco-text
 typing-extensions==4.16.0
-    # via tempora
-urllib3==2.7.0
+    # via
+    #   pydantic
+    #   pydantic-core
+    #   tempora
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via pydantic
+tzdata==2026.6
+    # via python-dateutil
+urllib3==2.8.0
     # via requests
-websockets==17.0.1
+virtualenv==21.15.6
+    # via pre-commit
+websockets==17.4
     # via -r requirements-minimal.in
 wheel==0.48.0
     # via pip-tools
 
 # The following packages are considered to be unsafe in a requirements file:
-pip==26.2.1
+pip==26.3
     # via pip-tools
-setuptools==84.0.0
+setuptools==84.2.1
     # via pip-tools
