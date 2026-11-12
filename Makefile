@@ -4,6 +4,9 @@ venv:
 	$(PYTHON) -m venv venv
 	venv/bin/pip install -r requirements.txt
 
+test:
+	venv/bin/python -m unittest discover -s tests
+
 upgrade-requirements: venv
 	venv/bin/pip install pip-tools
 	venv/bin/pip-compile -qU --allow-unsafe requirements-minimal.in -o requirements.txt

@@ -114,21 +114,21 @@ class Kari:
         self.irc_username_to_slack_avatar = {u['name']: u['profile']['image_512'] for u in avatar_resp.get('members', [])}
 
         self.slack_channels = KeyViewList(self._slack_paginated_api('conversations.list', 'channels'))
-        users = KeyViewList(self._slack_paginated_api('users.list', 'members'))
+        self.slack_users = KeyViewList(self._slack_paginated_api('users.list', 'members'))
 
         self.slack_channel_by_name = self.slack_channels.register_itemgetter('name')
         self.slack_channel_by_id = self.slack_channels.register_itemgetter('id')
 
-        own_user = next((u for u in users if u['name'] == config['slack']['username']), None)
+        own_user = next((u for u in self.slack_users if u['name'] == config['slack']['username']), None)
         if not own_user:
             raise ValueError(f"Configured bot username '{config['slack']['username']}' not found in Slack workspace")
         self.slack_own_user_id = own_user['id']
 
-        real_user = next((u for u in users if u['name'] == config['slack']['realuser_username']), None)
+        real_user = next((u for u in self.slack_users if u['name'] == config['slack']['realuser_username']), None)
         if not real_user:
             raise ValueError(f"Configured realuser username '{config['slack']['realuser_username']}' not found in Slack workspace")
         self.slack_real_user_id = real_user['id']
-        self.slack_user_by_id = users.register_itemgetter('id')
+        self.slack_user_by_id = self.slack_users.register_itemgetter('id')
 
         self._init_error_channel(config['slack']['errors'][1:])
 
@@ -238,6 +238,32 @@ class Kari:
             params['cursor'] = cursor
         return items
 
+    def get_slack_channel(self, channel_id):
+        channel = self.slack_channel_by_id.get(channel_id)
+        if not channel:
+            try:
+                resp = self.slack_api('conversations.info', {'channel': channel_id})
+                if resp.get('ok'):
+                    channel = resp['channel']
+                    if channel not in self.slack_channels:
+                        self.slack_channels.append(channel)
+            except Exception as ex:
+                log.warning(f'Failed to fetch channel {channel_id} from Slack API: {ex}')
+        return channel
+
+    def get_slack_user(self, user_id):
+        user = self.slack_user_by_id.get(user_id)
+        if not user:
+            try:
+                resp = self.slack_api('users.info', {'user': user_id})
+                if resp.get('ok'):
+                    user = resp['user']
+                    if user not in self.slack_users:
+                        self.slack_users.append(user)
+            except Exception as ex:
+                log.warning(f'Failed to fetch user {user_id} from Slack API: {ex}')
+        return user
+
     def irc_connect(self, config):
         while True:
             reactor = irc.client.Reactor()
@@ -311,9 +337,11 @@ class Kari:
             await asyncio.sleep(5)
 
     def _extract_pm_config(self, topic):
-        m = re.fullmatch(r'(?P<server>[^/]+)/(?P<target>[^/]+)', topic)
+        m = re.fullmatch(r'(?P<server>[^/]+)/(?P<target>[^/]+)', topic.strip())
         if m:
-            return m.groupdict()
+            res = m.groupdict()
+            res['target'] = res['target'].lower()
+            return res
         return None
 
     def _slack_join(self, channel_id):
@@ -365,7 +393,7 @@ class Kari:
         if is_public:
             peer = event.target
         else:
-            peer = event.source.nick
+            peer = event.source.nick.lower()
 
         full_name = IRCChannel.get_full_name(
             irc_server.conf['name'],
@@ -411,7 +439,11 @@ class Kari:
             if not resp['ok']:
                 return
 
-            # We will receive a channel_topic event. Complete the bridge registration there, in slack_message
+            # Register bridge immediately to prevent race with subsequent IRC messages
+            irc_channel = IRCChannel(name=event.source.nick.lower(), server=irc_server)
+            bridge = Bridge(slack_channel='#' + slack_channel_name, irc_channel=irc_channel)
+            log.debug(f'Registering DM bridge: {bridge}')
+            self.bridges.append(bridge)
 
             # Invite after configuring otherwise we will complain about getting a join message from the real user for a channel not yet configured.
             self._slack_invite(channel['id'])
@@ -497,19 +529,24 @@ class Kari:
             log.error(f'Failed to mirror upload {slack_url}: {ex}')
 
     async def slack_event(self, msg):
-        type_ = msg.get('type')
-
-        if type_ == 'events_api' and msg['payload'].get('type') == 'event_callback':
-            # I love doubly enveloped messages
-            self.slack_message(msg['payload']['event'])
-        elif type_ == 'hello':
-            debug_info = msg['debug_info']
-            log.debug(f"Connected to {debug_info['host']}, connection should last {debug_info['approximate_connection_time']}s")
-        elif type_ == 'disconnect':
-            raise Disconnection()
-
         if 'envelope_id' in msg:
             await self.slack_ws.send(json.dumps({'envelope_id': msg['envelope_id']}))
+
+        type_ = msg.get('type')
+
+        try:
+            if type_ == 'events_api' and msg['payload'].get('type') == 'event_callback':
+                # I love doubly enveloped messages
+                self.slack_message(msg['payload']['event'])
+            elif type_ == 'hello':
+                debug_info = msg['debug_info']
+                log.debug(f"Connected to {debug_info['host']}, connection should last {debug_info['approximate_connection_time']}s")
+            elif type_ == 'disconnect':
+                raise Disconnection()
+        except Disconnection:
+            raise
+        except Exception as ex:
+            log.error(f'Error processing slack event: {ex}', exc_info=True)
 
     def slack_message(self, msg):
         type_ = msg.get('type')
@@ -520,7 +557,11 @@ class Kari:
             if msg['channel'] == self.slack_error_channel_id:
                 return
 
-            slack_channel_name = '#' + self.slack_channel_by_id[msg['channel']]['name']
+            slack_channel = self.get_slack_channel(msg['channel'])
+            if not slack_channel:
+                log.error(f"{msg['channel']} not found in Slack channels, ignoring")
+                return
+            slack_channel_name = f"#{slack_channel['name']}"
             bridge = self.bridge_by_slack_channel.get(slack_channel_name)
 
             # Slack-only channel?
@@ -560,7 +601,8 @@ class Kari:
                         quoting_format = get_quoting_format(root.get('subtype'))
                         # No user if bot
                         if 'user' in root:
-                            nick = self.slack_user_by_id[root['user']]['name']
+                            user = self.get_slack_user(root['user'])
+                            nick = user['name'] if user else root['user']
                         else:
                             nick = root['username']
 
@@ -576,18 +618,19 @@ class Kari:
                     privmsg(irc_conn, irc_channel_name, msg['text'])
 
             elif subtype == 'me_message':
-                irc_conn.action(irc_channel_name, emojize(msg['text']))
+                if irc_conn and irc_conn.is_connected():
+                    try:
+                        irc_conn.action(irc_channel_name, emojize(msg['text']))
+                    except Exception as ex:
+                        log.error(f'Failed to send IRC action to {irc_channel_name}: {ex}')
+                else:
+                    log.warning(f'IRC connection not available, dropping action for {irc_channel_name}')
             elif subtype == 'channel_topic':
                 log.info('Channel topic changed event: %s', msg)
 
                 # Is this a PM bridge?
                 if irc_channel_name and irc_channel_name.startswith('#'):
                     return
-
-                # Deregister old mapping if there is any
-                if bridge:
-                    log.info('Removing mapping between Slack %s and IRC %s', slack_channel_name, irc_channel_name)
-                    self.bridges.remove(bridge)
 
                 # Register new mapping if any
                 pm_config = self._extract_pm_config(msg['topic'])
@@ -597,6 +640,15 @@ class Kari:
                     if not irc_server:
                         log.error('Nonexistent server specified in Slack channel topic: %s to configure %s', pm_config['server'], slack_channel_name)
                         return
+
+                    # If already bridged to this exact target, nothing to update
+                    if bridge and bridge.irc_channel.name == pm_config['target'] and bridge.irc_channel.server == irc_server:
+                        return
+
+                    # Deregister old mapping if there is any
+                    if bridge:
+                        log.info('Removing mapping between Slack %s and IRC %s', slack_channel_name, irc_channel_name)
+                        self.bridges.remove(bridge)
 
                     log.info('Adding mapping between Slack %s and IRC %s', slack_channel_name, pm_config['target'])
                     irc_channel = IRCChannel(name=pm_config['target'], server=irc_server)
@@ -609,10 +661,14 @@ class Kari:
                 log.debug(f'Not handling message event subtype {subtype}')
         elif type_ == 'channel_joined':
             log.info('Channel joined event: %s', msg)
-            slack_channel_name = '#' + self.slack_channel_by_id[msg['channel']['id']]['name']
+            channel = msg['channel']
+            if channel['id'] not in self.slack_channel_by_id:
+                self.slack_channels.append(channel)
+
+            slack_channel_name = f"#{channel['name']}"
 
             # Register new mapping if any
-            pm_config = self._extract_pm_config(msg['channel']['topic']['value'])
+            pm_config = self._extract_pm_config(channel['topic']['value'])
             if pm_config:
                 irc_server = self.irc_server_by_name.get(pm_config['server'])
 
@@ -627,31 +683,34 @@ class Kari:
                 self.bridges.append(bridge)
         elif type_ == 'channel_created':
             log.info('Channel created event: %s', msg)
-            self.slack_channels.append(msg['channel'])
+            if msg['channel']['id'] not in self.slack_channel_by_id:
+                self.slack_channels.append(msg['channel'])
         elif type_ == 'channel_rename':
             log.info('Channel renamed event: %s', msg)
 
-            slack_channel_name = '#' + self.slack_channel_by_id[msg['channel']['id']]['name']
-            bridge = self.bridge_by_slack_channel.get(slack_channel_name)
-            if bridge:
-                log.debug(f'Renaming bridge {bridge}')
-                bridge.slack_channel = '#' + msg['channel']['name']
-                self.bridge_by_slack_channel.refresh()
+            slack_channel = self.get_slack_channel(msg['channel']['id'])
+            if slack_channel:
+                slack_channel_name = f"#{slack_channel['name']}"
+                bridge = self.bridge_by_slack_channel.get(slack_channel_name)
+                if bridge:
+                    log.debug(f'Renaming bridge {bridge}')
+                    bridge.slack_channel = f"#{msg['channel']['name']}"
+                    self.bridge_by_slack_channel.refresh()
 
-            self.slack_channel_by_id[msg['channel']['id']]['name'] = msg['channel']['name']
-            self.slack_channel_by_name.refresh()
+                slack_channel['name'] = msg['channel']['name']
+                self.slack_channel_by_name.refresh()
         elif type_ == 'channel_deleted':
             log.info('Channel deleted event: %s', msg)
 
-            slack_channel_name = '#' + self.slack_channel_by_id[msg['channel']]['name']
-            bridge = self.bridge_by_slack_channel.get(slack_channel_name)
-            if bridge:
-                log.debug(f'Removing bridge {bridge}')
-                self.bridges.remove(bridge)
+            existing = self.slack_channel_by_id.get(msg['channel'])
+            if existing:
+                slack_channel_name = f"#{existing['name']}"
+                bridge = self.bridge_by_slack_channel.get(slack_channel_name)
+                if bridge:
+                    log.debug(f'Removing bridge {bridge}')
+                    self.bridges.remove(bridge)
 
-            self.slack_channels.remove(
-                self.slack_channel_by_id[msg['channel']]
-            )
+                self.slack_channels.remove(existing)
         elif type_ == 'goodbye':
             raise Disconnection()
         elif type_ == 'error':
@@ -767,6 +826,10 @@ def reformat_slack(msg):
 
 
 def privmsg(irc_conn, irc_channel, msg, should_reformat=True):
+    if not irc_conn or not irc_conn.is_connected():
+        log.warning(f'IRC connection not available, dropping message for {irc_channel}')
+        return
+
     if should_reformat:
         msg = reformat_slack(msg)
 
@@ -781,7 +844,11 @@ def privmsg(irc_conn, irc_channel, msg, should_reformat=True):
             space = chunk.rfind(' ')
             if len(line) > len(chunk) and space > 0:
                 chunk = chunk[:space]
-            irc_conn.privmsg(irc_channel, chunk)
+            try:
+                irc_conn.privmsg(irc_channel, chunk)
+            except Exception as ex:
+                log.error(f'Failed to send PRIVMSG to {irc_channel}: {ex}')
+                return
             line = line[len(chunk):].lstrip(' ')
 
 
